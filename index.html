@@ -196,7 +196,7 @@ body{font-size:16px}
 </div>
 <dialog id="mapDialog" aria-label="校园地图">
   <div class="sheet">
-    <div class="plan" id="plan"><img id="planImage" src="plan-8caf384817.jpg" alt="北向校园总平面"><i id="current"></i><b>N ↑</b></div>
+    <div class="plan" id="plan"><img id="planImage" alt="北向校园总平面"><i id="current"></i><b>N ↑</b></div>
     <section>
       <button class="close icon" aria-label="关闭地图"><svg><use href="#close"/></svg></button>
       <h2>校园地图</h2>
@@ -809,19 +809,85 @@ function student(){
 
 'use strict';
 const $=id=>document.getElementById(id);
+// Both content-addressed assets live on the same Pages site. Download small
+// independent ranges so one stalled request does not restart the whole scene.
+async function downloadCampus() {
+  const items=[
+    {file:'campus-ff0b01a451.bin',size:8036172,workers:4,type:'application/octet-stream'},
+    {file:'plan-8caf384817.jpg',size:1545698,workers:2,type:'image/jpeg'}
+  ];
+  const total=items.reduce((a,b)=>a+b.size,0);
+  let completed=0,stopped=false;
+  const label=$('loadText');
+  function progress(n){
+    completed+=n;
+    if(!stopped)label.textContent='黄岛校区 · 正在加载 '+Math.min(100,Math.round(completed*100/total))+'%';
+  }
+  let cache;
+  try{cache=await caches.open('qut-huangdao-walk-v1')}catch{}
+  async function read({file,size,workers,type}){
+    const url=new URL(file,location.href).href;
+    if(cache)try{
+      const saved=await cache.match(url);
+      if(saved){
+        const blob=await saved.blob();
+        if(blob.size===size){progress(size);return blob}
+        await cache.delete(url);
+      }
+    }catch{}
+    const chunk=256*1024,output=new Uint8Array(size);
+    let next=0,whole=false,received=0;
+    async function segment(start,attempt=0){
+      const end=Math.min(size,start+chunk)-1;
+      const signal=new AbortController();
+      let timeout;
+      try{
+        timeout=setTimeout(()=>signal.abort(),12000+attempt*5000);
+        const r=await fetch(url,{headers:{Range:'bytes='+start+'-'+end},cache:'no-store',signal:signal.signal});
+        if(r.status===200){
+          clearTimeout(timeout);
+          timeout=setTimeout(()=>signal.abort(),90000);
+          const data=await r.arrayBuffer();
+          if(data.byteLength!==size)throw new Error('incomplete response');
+          if(!whole){whole=true;output.set(new Uint8Array(data));progress(size-received)}
+          return;
+        }
+        if(r.status!==206||r.headers.get('content-range')!=='bytes '+start+'-'+end+'/'+size)throw new Error('invalid range');
+        const piece=new Uint8Array(await r.arrayBuffer());
+        if(piece.length!==end-start+1)throw new Error('incomplete range');
+        if(!whole){output.set(piece,start);received+=piece.length;progress(piece.length)}
+      }catch(e){
+        if(stopped||whole)return;
+        if(attempt>=3){stopped=true;throw new Error('网络连接不稳定，请重新载入，或换用系统浏览器打开。')}
+        await new Promise(done=>setTimeout(done,300*(attempt+1)));
+        return segment(start,attempt+1);
+      }finally{clearTimeout(timeout)}
+    }
+    async function consume(){
+      while(!whole&&!stopped&&next<size){
+        const start=next;next+=chunk;
+        await segment(start);
+      }
+    }
+    // Check for range support before sending parallel requests.
+    await segment(0);next=chunk;
+    if(!whole)await Promise.all(Array.from({length:workers},consume));
+    if(!whole&&received!==size)throw new Error('校园资源下载中断，请重新载入。');
+    const result=new Blob([output],{type});
+    if(cache)try{await cache.put(url,new Response(result,{headers:{'Content-Type':type}}))}catch{}
+    return result;
+  }
+  const [data,map]=await Promise.all(items.map(read));
+  $('planImage').src=URL.createObjectURL(map);
+  label.textContent='正在展开三维场景…';
+  return data;
+}
+
+
 async function loadScene(meta) {
   if(!window.DecompressionStream)throw new Error('请用新版 Chrome、Edge 或 Safari 浏览器打开。');
-  const response=await fetch('./campus-ff0b01a451.bin');
-  if(!response.ok||!response.body)throw new Error('校园模型暂时没有加载成功，请重新载入。');
-  let received=0;
-  const monitor=new TransformStream({
-    transform(block,output){
-      received+=block.byteLength;
-      $('loadText').textContent='黄岛校区 · 正在加载 '+Math.min(100,Math.round(received*100/8036172))+'%';
-      output.enqueue(block);
-    }
-  });
-  const raw=await new Response(response.body.pipeThrough(monitor).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  const compressed=await downloadCampus();
+  const raw=await new Response(compressed.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   function decode(start,n,stride){
     const v=new Uint16Array(raw,start,n*stride),src=new Uint8Array(raw,start,n*stride*2).slice();
     for(let i=0;i<stride;i++){
